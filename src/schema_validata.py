@@ -30,7 +30,10 @@ try:
     if os.environ.get("SPARK_EXECUTOR_ID") is None:
         try:
             # Attempt to access the gateway; if this fails, we are in a non-JVM context
-            if SparkContext._gateway is not None:
+            # Spark Connect (e.g. Databricks serverless) has no JVM gateway on the client,
+            # so also check the Spark Connect mode flag set by the runtime
+            spark_connect_mode = os.environ.get("SPARK_CONNECT_MODE_ENABLED") == "1"
+            if SparkContext._gateway is not None or spark_connect_mode:
                 import pyspark.pandas as ps
                 import pyspark.sql.functions as F
                 from pyspark.sql.types import *
@@ -3287,6 +3290,13 @@ def infer_and_replace_view_schema(spark, view_name):
     # Get the existing view as a DataFrame
     existing_view_df = spark.sql(f"SELECT * FROM {view_name}")
 
+    # cast timestamp/date columns to string before calling .toPandas(); this avoids 
+    # pyarrow nanosecond casting errors on out-of-bounds dates (e.g., year 144 AD)
+    for field in existing_view_df.schema.fields:
+        dtype_str = field.dataType.simpleString().lower()
+        if isinstance(field.dataType, (TimestampType, DateType)) or 'timestamp' in dtype_str or 'date' in dtype_str:
+            existing_view_df = existing_view_df.withColumn(field.name, F.col(field.name).cast("string"))
+
     # Convert the Spark DataFrame to a Pandas DataFrame
     pd_df = existing_view_df.toPandas()
 
@@ -3296,7 +3306,11 @@ def infer_and_replace_view_schema(spark, view_name):
         non_null_values = get_non_null_values(pd_df[col])
         
         if len(non_null_values) == 0:
-            dtypes[col] = str  # Ensure empty columns end up as string
+            # if all values are null and the column name suggests date/time, set as datetime
+            if any(x in col.lower() for x in ['date', 'time', 'timestamp', 'dt']):
+                dtypes[col] = 'datetime'
+            else:
+                dtypes[col] = str  # Ensure empty columns end up as string
         elif identify_leading_zeros(non_null_values):
             dtypes[col] = str  # Preserve leading zeros
         elif pd.api.types.is_bool_dtype(non_null_values):
@@ -3304,7 +3318,7 @@ def infer_and_replace_view_schema(spark, view_name):
         elif pd.api.types.is_numeric_dtype(non_null_values):
             dtypes[col] = check_all_int(non_null_values)
         elif pd.api.types.is_string_dtype(non_null_values) or \
-             pd.api.types.is_categorical_dtype(non_null_values):
+             isinstance(non_null_values.dtype, pd.CategoricalDtype):
             dtypes[col] = check_all_int(non_null_values)
         else:
             dtypes[col] = str
@@ -3315,13 +3329,31 @@ def infer_and_replace_view_schema(spark, view_name):
     except:
         pass  # leave it be
 
+    # strip timezone info from inferred datetime columns to prevent ZoneInfoNotFoundError;
+    # out-of-bounds dates are coerced to NaT (null)
+    dt_cols = pd_df.select_dtypes(include=['datetime', 'datetimetz']).columns
+    for col in dt_cols:
+        if hasattr(pd_df[col], 'dt') and pd_df[col].dt.tz is not None:
+            pd_df[col] = pd_df[col].dt.tz_localize(None)
+        pd_df[col] = pd.to_datetime(pd_df[col], errors='coerce')
+
+    # for columns inferred as 'datetime' but all null, force the datetime dtype
+    for col, dtype in dtypes.items():
+        if dtype == 'datetime' and pd_df[col].isnull().all():
+            pd_df[col] = pd.to_datetime(pd_df[col], errors='coerce')
+
     # Convert the Pandas DataFrame back to a Spark DataFrame
     inferred_schema_df = ps.from_pandas(pd_df).to_spark()
     inferred_schema_df.createOrReplaceTempView(view_name)
 
     # Replace the view with the new DataFrame
     inferred_schema_df.createOrReplaceTempView(view_name)
-    Config.SPARK_SESSION.catalog.refreshTable(view_name)
+    # REFRESH TABLE is not supported on serverless (Spark Connect) compute; the temp 
+    # view was just replaced above, so the refresh can be skipped there
+    try:
+        Config.SPARK_SESSION.catalog.refreshTable(view_name)
+    except Exception:
+        pass
 
 #----------------------------------------------------------------------------------
 
@@ -3708,10 +3740,11 @@ def convert_to_pyspark_pandas(df):
     """
     Ensures Pandas DataFrames are compatible with Spark engine.
     New: Handles timezone-aware datetimes and mixed-type object columns.
+    Handles pyspark.sql.DataFrame by converting to pandas-on-Spark DataFrame.
 
     Parameters
     ----------
-    df : pandas.DataFrame or pyspark.pandas.DataFrame
+    df : pandas.DataFrame, pyspark.pandas.DataFrame, or pyspark.sql.DataFrame
         Input DataFrame to sanitize and convert.
 
     Returns
@@ -3726,6 +3759,11 @@ def convert_to_pyspark_pandas(df):
     """
     import pyspark.pandas as ps
     
+    # handle pyspark.sql.DataFrame (classic and Spark Connect DataFrames share this base class)
+    import pyspark.sql
+    if isinstance(df, pyspark.sql.DataFrame):
+        return df.pandas_api()
+
     # already a Spark-Pandas DataFrame
     if 'pyspark.pandas' in str(type(df)):
         return df
@@ -3814,6 +3852,103 @@ def replace_sql_vars_in_string(sql_statement, variables_dict=Config.SQL_STATEMEN
 
 #----------------------------------------------------------------------------------
 
+def remove_sql_comments(sql_statement):
+    """
+    Removes comments from a SQL statement while preserving string literals,
+    quoted identifiers, and optimizer hints.
+
+    Parameters
+    ----------
+    sql_statement : str
+        The SQL statement to clean.
+
+    Returns
+    -------
+    str
+        The SQL statement with '--' line comments and '/* */' block comments removed.
+
+    Notes
+    -----
+    comment markers inside single-quoted or double-quoted strings and backtick-quoted 
+    identifiers are kept. backslash escapes and doubled quotes are honored in strings, 
+    except in raw strings (r'...'), which do not use escapes.
+    nested block comments are supported, as in Spark SQL. 
+    optimizer hints ('/*+ ... */') are kept because they change how the query runs.
+    line breaks that end '--' comments are kept, and each block comment is replaced 
+    with a single space so tokens on either side stay separated.
+
+    Example
+    -------
+    >>> remove_sql_comments("SELECT a /* x */ FROM t WHERE b = '--keep' -- note")
+    "SELECT a   FROM t WHERE b = '--keep' "
+    """
+    if not isinstance(sql_statement, str):
+        return sql_statement
+
+    result = []
+    i = 0
+    n = len(sql_statement)
+
+    while i < n:
+        ch = sql_statement[i]
+        nxt = sql_statement[i + 1] if i + 1 < n else ''
+
+        # copy quoted strings and quoted identifiers through unchanged
+        if ch in ("'", '"', '`'):
+            # raw strings (r'...') treat backslashes as literal characters
+            is_raw = (ch != '`' and i > 0 and sql_statement[i - 1] in 'rR' and
+                      (i == 1 or not (sql_statement[i - 2].isalnum() or sql_statement[i - 2] == '_')))
+            j = i + 1
+            while j < n:
+                if sql_statement[j] == '\\' and ch != '`' and not is_raw:
+                    j += 2  # skip the escaped character
+                    continue
+                if sql_statement[j] == ch:
+                    # a doubled quote is an escaped quote character
+                    if j + 1 < n and sql_statement[j + 1] == ch:
+                        j += 2
+                        continue
+                    break
+                j += 1
+            result.append(sql_statement[i:j + 1])
+            i = j + 1
+
+        # line comment: drop text up to (not including) the line break
+        elif ch == '-' and nxt == '-':
+            j = sql_statement.find('\n', i)
+            i = n if j == -1 else j
+
+        # optimizer hint: copy through unchanged
+        elif ch == '/' and nxt == '*' and sql_statement[i + 2:i + 3] == '+':
+            j = sql_statement.find('*/', i + 3)
+            j = n if j == -1 else j + 2
+            result.append(sql_statement[i:j])
+            i = j
+
+        # block comment (nested comments supported): replace with a single space
+        elif ch == '/' and nxt == '*':
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if sql_statement.startswith('/*', j):
+                    depth += 1
+                    j += 2
+                elif sql_statement.startswith('*/', j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            result.append(' ')
+            i = j
+
+        else:
+            result.append(ch)
+            i += 1
+
+    return ''.join(result)
+
+#----------------------------------------------------------------------------------
+
 def get_rows_with_condition_spark(sql_statement, primary_table=None, error_message='Error', error_level='error'):
     """
     Executes a SQL statement in Spark and returns rows from the result, 
@@ -3844,6 +3979,9 @@ def get_rows_with_condition_spark(sql_statement, primary_table=None, error_messa
     sql_statement = replace_sql_vars_in_string(sql_statement)
     print(f'\nRunning query: \n\t\t{sql_statement}')
     
+    # remove sql comments before collapsing whitespace; otherwise a '--' comment 
+    # would comment out the rest of the single-line statement
+    sql_statement = remove_sql_comments(sql_statement)
     sql_statement = re.sub(r'\s+', ' ', sql_statement.strip())
     sql_statement = re.sub(r'[\x00-\x1F\x7F\u200B\uFEFF]', '', sql_statement, flags=re.UNICODE)
 
