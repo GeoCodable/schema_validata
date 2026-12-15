@@ -548,7 +548,7 @@ def get_best_uid_column(df, preferred_column=None):
 
     Parameters
     ----------
-    df : pandas.DataFrame or pyspark.pandas.DataFrame
+    df : pandas.DataFrame, pyspark.pandas.DataFrame, or pyspark.sql.DataFrame
         Input DataFrame to evaluate for UID columns.
     preferred_column : str, optional
         Column name to prioritize if present.
@@ -570,22 +570,59 @@ def get_best_uid_column(df, preferred_column=None):
     returns the column name that best fits UID criteria, using a priority chain: uniqueness, type, name, preference, uniqueness count, and original position.
     assumes that the DataFrame is convertible to pyspark.pandas for distributed environments.
     """
-    # normalize DataFrame to pyspark.pandas for compatibility
-    df = convert_to_pyspark_pandas(df)
-    
-    if df is None or df.columns.empty:
-        raise ValueError("DataFrame has no columns to select from.")
+    # pyspark.sql.DataFrame: compute column statistics natively in Spark; this avoids the 
+    # pandas API on Spark (ANSI mode advice) and driver-side to_numpy() calls
+    spark_stats = None
+    if SparkDataFrame is not None and isinstance(df, SparkDataFrame):
+        if len(df.columns) == 0:
+            raise ValueError("DataFrame has no columns to select from.")
 
-    # compute total row count and unique value counts for each column
-    total_len = len(df)
-    all_uniques = df.nunique()
+        # one pass for the row count, unique value counts, and a non-null sample per column
+        stats_row = df.agg(
+            F.count(F.lit(1)).alias('total_len'),
+            *[F.countDistinct(df[c]).alias(f'nunique_{i}') for i, c in enumerate(df.columns)],
+            *[F.first(df[c], ignorenulls=True).cast('string').alias(f'sample_{i}') for i, c in enumerate(df.columns)]
+        ).first()
+
+        # map Spark type names to the dtype names pandas API on Spark reports, so the 
+        # ranking below treats each column the same way as before
+        def spark_to_pd_dtype(t):
+            if t in ('tinyint', 'smallint', 'int', 'bigint'):
+                return {'tinyint': 'int8', 'smallint': 'int16', 'int': 'int32', 'bigint': 'int64'}[t]
+            if t in ('float', 'double'):
+                return {'float': 'float32', 'double': 'float64'}[t]
+            if t == 'boolean':
+                return 'bool'
+            if t.startswith('timestamp'):
+                return 'datetime64[ns]'
+            return 'object'  # string, date, decimal, binary, and complex types
+
+        spark_stats = {
+            c: {'dtype': spark_to_pd_dtype(t), 'sample': stats_row[f'sample_{i}']}
+            for i, (c, t) in enumerate(df.dtypes)
+        }
+        total_len = stats_row['total_len']
+        all_uniques = {c: stats_row[f'nunique_{i}'] for i, c in enumerate(df.columns)}
+    else:
+        # normalize DataFrame to pyspark.pandas for compatibility
+        df = convert_to_pyspark_pandas(df)
+        
+        if df is None or df.columns.empty:
+            raise ValueError("DataFrame has no columns to select from.")
+
+        # compute total row count and unique value counts for each column
+        total_len = len(df)
+        all_uniques = df.nunique()
     
     col_scores = []
 
     # enumerate columns to track original position for fallback
     for i, col in enumerate(df.columns):
-        series = df[col]
-        dtype_str = str(series.dtype).lower()
+        if spark_stats is not None:
+            dtype_str = spark_stats[col]['dtype']
+        else:
+            series = df[col]
+            dtype_str = str(series.dtype).lower()
         col_name_upper = str(col).upper()
         
         unique_count = all_uniques[col]
@@ -596,7 +633,10 @@ def get_best_uid_column(df, preferred_column=None):
         if ("int" in dtype_str) and ("bool" not in dtype_str):
             type_rank = 1
         elif "string" in dtype_str or "object" in dtype_str:
-            sample = series.dropna().head(1).astype(str).values
+            if spark_stats is not None:
+                sample = [] if spark_stats[col]['sample'] is None else [spark_stats[col]['sample']]
+            else:
+                sample = series.dropna().head(1).astype(str).values
             type_rank = 1.5 if (len(sample) > 0 and len(sample[0]) == 36) else 2
         elif "float" in dtype_str or "decimal" in dtype_str:
             type_rank = 3
@@ -3343,7 +3383,7 @@ def infer_and_replace_view_schema(spark, view_name):
             pd_df[col] = pd.to_datetime(pd_df[col], errors='coerce')
 
     # Convert the Pandas DataFrame back to a Spark DataFrame
-    inferred_schema_df = ps.from_pandas(pd_df).to_spark()
+    inferred_schema_df = pandas_to_spark_df(pd_df, spark)
     inferred_schema_df.createOrReplaceTempView(view_name)
 
     # Replace the view with the new DataFrame
@@ -3453,12 +3493,12 @@ def load_files_to_sql(files, include_tables=[]):
                 # if bool(include_tables) and tn not in include_tables:
                 #     continue
                 
-                # Convert pandas DataFrame to pyspark.pandas DataFrame and create a Spark SQL table
+                # Convert pandas DataFrame to a Spark DataFrame and create a Spark SQL table
                 if isinstance(df, pd.DataFrame):
-                    ps_df = ps.DataFrame(df)
+                    spark_df = pandas_to_spark_df(df)
                 else:
-                    ps_df = df
-                ps_df.to_spark().createOrReplaceTempView(tn)
+                    spark_df = df.to_spark()
+                spark_df.createOrReplaceTempView(tn)
                 
                 infer_and_replace_view_schema(Config.SPARK_SESSION, tn)
                 print(f'\t\t-Loaded: {tn}...')
@@ -3787,6 +3827,42 @@ def convert_to_pyspark_pandas(df):
             return df
             
     return df
+
+#----------------------------------------------------------------------------------
+
+def pandas_to_spark_df(pdf, spark=None):
+    """
+    Converts a pandas DataFrame to a pyspark.sql.DataFrame without the pandas API on Spark.
+
+    Parameters
+    ----------
+    pdf : pandas.DataFrame
+        Input DataFrame to convert.
+    spark : SparkSession, optional
+        Spark session to use. Defaults to Config.SPARK_SESSION.
+
+    Returns
+    -------
+    pyspark.sql.DataFrame
+        Spark DataFrame with the same columns, types, and values.
+
+    Notes
+    -----
+    pandas API on Spark follows pandas behavior, not SQL, and advises against use when 
+    spark.sql.ansi.enabled is True (the Databricks default); plain Spark avoids that.
+    the schema of an empty DataFrame can not be inferred from its rows, so it is built 
+    from the pandas dtypes with Arrow, keeping timestamps as TIMESTAMP (not TIMESTAMP_NTZ) 
+    to match pandas API on Spark.
+    """
+    spark = spark or Config.SPARK_SESSION
+
+    if len(pdf) > 0:
+        return spark.createDataFrame(pdf)
+
+    import pyarrow as pa
+    from pyspark.sql.pandas.types import from_arrow_schema
+    schema = from_arrow_schema(pa.Schema.from_pandas(pdf, preserve_index=False), prefer_timestamp_ntz=False)
+    return spark.createDataFrame([], schema=schema)
 
 #----------------------------------------------------------------------------------
 
@@ -4164,7 +4240,7 @@ def find_errors_with_sql(data_dict_path, files, sheet_name=None):
     # load rules sheet from Excel; use pandas for small metadata files
     try:
         pdf = pd.read_excel(to_dbfs_path(data_dict_path), sheet_name=sheet_name)
-        rules_df = ps.from_pandas(pdf)
+        rules_df = pdf
     except Exception as e:
         print(f"Warning: Could not open or find sheet in '{data_dict_path}': {e}")
         return errors_df
