@@ -9,7 +9,7 @@ if os.path.exists('README.md'):
 
 setuptools.setup(
     name='schema_validata',                 # name of the package
-    version='0.0.5',                        # release version
+    version='0.0.6',                        # release version; bump on every change so pip installs the update
     author='ahamptonTIA',                   # org/author
     description=\
         '''
@@ -26,6 +26,7 @@ setuptools.setup(
                         'Programming Language :: Python :: 3',
                         'Programming Language :: Python :: 3.10',
                         'Programming Language :: Python :: 3.11',
+                        'Programming Language :: Python :: 3.12',
                         'License :: OSI Approved :: MIT License',
                         'Operating System :: OS Independent',
                         'Natural Language :: English',
@@ -53,6 +54,7 @@ setuptools.setup(
         'sqlglot>=10.0.0',                  # SQL parsing with Databricks dialect
         'sqllineage>=1.4.0',                # SQL lineage extraction (fallback parser)
         'sql_metadata>=1.0.0,<3.0.0',       # SQL metadata extraction utility
+        'sqlparse>=0.4.1,<0.6.0',           # SQL statement parsing (imported directly; range used by sql_metadata)
         
         # Excel file handling - compatible across all Databricks runtimes
         'openpyxl>=3.0.0',           # Compatible with all Databricks runtimes
@@ -61,6 +63,6 @@ setuptools.setup(
         'chardet>=4.0.0',            # Compatible with all Databricks runtimes
         
         # Date/time utilities
-        'python-dateutil>=2.8.0',    # Robust date parsing across Python versions
+        'python-dateutil>=2.8.0,<3.0.0',    # Robust date parsing; <3.0.0 matches botocore preinstalled on Databricks
     ]
 )

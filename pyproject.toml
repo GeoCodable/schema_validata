@@ -1,0 +1,5 @@
+# Build configuration (PEP 517/518): tells pip which tool builds this package.
+# Package metadata and dependencies remain in setup.py.
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
